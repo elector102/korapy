@@ -755,7 +755,86 @@ def _push_extra(tgt, *, git, ssh_probe=None, gh_login=None):
         raise LaunchError(str(err)) from None
 
 
-def _model_chains(tgt, pool, ledger, now, chains):
+def _effective_chains(chains, runtime, model, pool):
+    """Quota chains for the actual runtime and explicit model, when identifiable."""
+    effective = dict(chains or {})
+    available = {getattr(provider, "name", provider) for provider in pool}
+    if runtime == muse.NAME:
+        effective = {
+            role: chain for role, chain in effective.items() if role == models.DEFAULT_ROLE
+        }
+        # Muse strips the provider prefix and always runs its own backend.
+        if runtime in available:
+            if model is not None:
+                return {models.DEFAULT_ROLE: [f"{runtime}/{models.bare_id(model)}"]}
+            chain = effective.get(models.DEFAULT_ROLE, [])
+            if chain:
+                return {
+                    models.DEFAULT_ROLE: [f"{runtime}/{models.bare_id(entry)}" for entry in chain]
+                }
+        elif model is not None:
+            # Without the canonical account name, a single configured provider
+            # is operator evidence of the alias; a foreign prefix is not.
+            providers = {
+                quota.chain_provider(entry) for entry in effective.get(models.DEFAULT_ROLE, [])
+            }
+            if len(providers) == 1:
+                provider = next(iter(providers))
+                return {models.DEFAULT_ROLE: [f"{provider}/{models.bare_id(model)}"]}
+            return {}
+    if model is None:
+        return effective
+    declared = effective.pop(models.DEFAULT_ROLE, [])
+    if "/" in model and quota.chain_provider(model) in available:
+        effective[models.DEFAULT_ROLE] = [model]
+    elif "/" not in model:
+        matches = [entry for entry in declared if models.bare_id(entry) == model]
+        providers = {quota.chain_provider(entry) for entry in matches}
+        if len(providers) == 1:
+            effective[models.DEFAULT_ROLE] = [matches[0]]
+    return effective
+
+
+def _resume_model(session, runtime, recorded, model, model_given):
+    """The explicit override, or the legacy Muse config when no chain was saved."""
+    if model_given:
+        return model
+    if runtime == muse.NAME and (recorded is None or recorded.chains is None):
+        try:
+            return model or muse._model_of(muse._read_config(session), session)
+        except (ValueError, OSError) as err:
+            raise LaunchError(f"cannot read the agent's session: {err}") from None
+    return None
+
+
+def _resume_quota(tgt, recorded, *, pool, ledger, now, runtime=None, model=None):
+    """Check the saved runtime chains, never the unrelated current profile.
+
+    An old record with no chains and no identifiable model has unknown
+    provider identity. Preserve its existing session instead of guessing.
+    """
+    runtime = recorded.runtime if recorded is not None else runtime
+    chains = recorded.chains if recorded is not None else None
+    actual_model = model if model is not None else (recorded.model if recorded else None)
+    if chains is None or actual_model is not None:
+        chains = _effective_chains(chains or {}, runtime, actual_model, pool)
+    else:
+        chains = _effective_chains(chains, runtime, None, pool)
+    if runtime == muse.NAME and chains.get(models.DEFAULT_ROLE):
+        chains = {models.DEFAULT_ROLE: chains[models.DEFAULT_ROLE][:1]}
+    _model_chains(
+        tgt,
+        pool,
+        ledger,
+        now,
+        chains,
+        runtime=runtime,
+        unknown_model=(actual_model is not None or recorded is None or recorded.chains is None),
+    )
+    return chains
+
+
+def _model_chains(tgt, pool, ledger, now, chains, *, runtime=None, unknown_model=False):
     """The profile's validated, re-routed chains, or {} when it declares none.
 
     Every entry must name a provider from the pool (exit 4 naming role and
@@ -766,17 +845,33 @@ def _model_chains(tgt, pool, ledger, now, chains):
     since the cutover, so there is no settings fallback here.
     """
     chains = dict(chains)
-    if not chains:
+    # A default Muse model is selected by its runtime, not by a model chain.
+    # Check its known provider without feeding a fabricated model to the CLI.
+    quota_chains = chains
+    if (
+        not chains
+        and runtime == muse.NAME
+        and any(getattr(provider, "name", provider) == runtime for provider in pool)
+    ):
+        quota_chains = {models.DEFAULT_ROLE: [runtime]}
+    if (
+        unknown_model
+        and not quota_chains.get(models.DEFAULT_ROLE)
+        and tgt.resolved["quota.unknown_blocks"]
+    ):
+        raise models.Exhausted("provider quota unknown for the effective model: try later")
+    if not quota_chains:
         return {}
-    models.validate(chains, pool)
-    return models.check(
-        chains,
+    models.validate(quota_chains, pool)
+    checked = models.check(
+        quota_chains,
         ledger,
         now,
-        stale_after=quota.stale_after_for(chains, pool),
+        stale_after=quota.stale_after_for(quota_chains, pool),
         low_pct=tgt.resolved["quota.low_pct"],
         unknown_blocks=tgt.resolved["quota.unknown_blocks"],
     )
+    return checked if chains else {}
 
 
 @dataclass(frozen=True)
@@ -916,7 +1011,16 @@ def select_profile(
         provenance = replace(
             provenance, source=f"{provenance.source} (refined by {' '.join(bits)})"
         )
-    chains = _model_chains(tgt, pool, ledger, moment, chains=profile.models)
+    effective = _effective_chains(profile.models, refined, model, pool)
+    chains = _model_chains(
+        tgt,
+        pool,
+        ledger,
+        moment,
+        chains=effective,
+        runtime=refined,
+        unknown_model=model is not None,
+    )
     return SelectedProfile(
         profile=profile, runtime=refined, model=model, chains=chains, provenance=provenance
     )
@@ -1279,6 +1383,7 @@ def launch(
                 selection.provenance,
                 model=selection.model,
                 runtime=selection.runtime,
+                chains=selection.chains,
             )
         except (profiles.ProfileError, OSError) as err:
             _drop_session_id(session)
@@ -1595,7 +1700,7 @@ def resume(
         raise _no_session(tgt, number, role, "session to resume")
     _check_pinned(session, expect_session, tgt, number, role)
     selection = None
-    if profile is not None or model is not None or runtime is not None:
+    if profile is not None or runtime is not None:
         selection = select_profile(
             tgt,
             number,
@@ -1621,6 +1726,16 @@ def resume(
         else:
             session_runtime = runtimes.recorded(session)
             adapter = _adapter(session_runtime)
+        quota_model = _resume_model(session, session_runtime, recorded, model, model_given)
+        _resume_quota(
+            tgt,
+            recorded,
+            pool=(pool_fn or accounts.providers)(),
+            ledger=(ledger_fn or quota_ledger.load)(),
+            now=(now_fn or time.time)(),
+            runtime=session_runtime,
+            model=quota_model,
+        )
     else:
         adapter = _adapter(selection.runtime)
         session_runtime = selection.runtime
@@ -1713,6 +1828,7 @@ def resume(
                     selection.provenance,
                     model=selection.model,
                     runtime=selection.runtime,
+                    chains=selection.chains,
                 )
             except (profiles.ProfileError, OSError) as err:
                 raise LaunchError(f"cannot write the agent's profile record: {err}") from None
@@ -1727,11 +1843,40 @@ def resume(
             else:
                 session_runtime = runtimes.recorded(session)
                 adapter = _adapter(session_runtime)
+            quota_model = _resume_model(session, session_runtime, reread, model, model_given)
+            chains = _resume_quota(
+                tgt,
+                reread,
+                pool=(pool_fn or accounts.providers)(),
+                ledger=(ledger_fn or quota_ledger.load)(),
+                now=(now_fn or time.time)(),
+                runtime=session_runtime,
+                model=quota_model,
+            )
             handle = adapter.resume_handle(session)
             if handle is None:
                 raise LaunchError(
                     f"#{number} of {tgt.repo} has no {adapter.name} session to resume for role {role!r}"
                 )
+            if model_given and reread is not None:
+                provenance = profiles.Provenance(
+                    reread.layer,
+                    reread.layer_name,
+                    f"{reread.source} (refined by --model {model})",
+                    reread.name,
+                    reread.until,
+                )
+                try:
+                    profiles.record_profile(
+                        session,
+                        profiles.Profile(reread.name, session_runtime),
+                        provenance,
+                        model=model,
+                        runtime=session_runtime,
+                        chains=chains,
+                    )
+                except (profiles.ProfileError, OSError) as err:
+                    raise LaunchError(f"cannot write the agent's profile record: {err}") from None
         recorded = _recorded_role(session)
         if adapter.name == muse.NAME:
             try:

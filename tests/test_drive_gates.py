@@ -819,6 +819,17 @@ class QuotaGateTest(unittest.TestCase):
         self.assertIn("quota", gated.reason)
         self.assertIn("worker", gated.reason)
 
+    def test_project_refresh_union_cannot_block_an_unrelated_ticket(self):
+        gated = gate(
+            entry(),
+            quota_source=drive.RefreshQuotaSource(
+                chains={"worker": ["live/model"], "reviewer": ["tired/model"]}
+            ),
+            ledger=exhausted_ledger("tired", 2000.0),
+        )
+        # The launch checks the ticket's actual provider, not the refresh union.
+        self.assertEqual((gated.verdict, gated.code), ("start", ""))
+
     def test_a_project_without_chains_passes_the_quota_gate(self):
         gated = gate(entry(), ledger=exhausted_ledger("tired", 2000.0))
         self.assertEqual((gated.verdict, gated.code), ("start", ""))

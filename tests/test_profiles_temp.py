@@ -136,6 +136,28 @@ class SessionRecord(unittest.TestCase):
             stored = json.load(handle)
         self.assertEqual(stored["profile"], "fast")
 
+    def test_quota_snapshot_is_compatible_with_legacy_profile_record(self):
+        found, provenance = resolve(
+            parsed("fast", "sixth"), sel(override=over("global", "fast", T0 + 3600))
+        )
+        directory = session_dir()
+        chains = {"default": ["provider-a/model-x"]}
+        profiles.record_profile(directory, found, provenance, chains=chains)
+        stored = profiles.recorded_profile(directory)
+        assert stored is not None
+        self.assertEqual(stored.chains, chains)
+        path = os.path.join(directory, profiles.PROFILE_FILE)
+        with open(path, encoding="utf-8") as handle:
+            raw = json.load(handle)
+        self.assertNotIn("chains", raw)
+        # An older executable may modify the profile; its stale snapshot must not apply.
+        raw["model"] = "provider-b/model-y"
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(raw, handle)
+        updated = profiles.recorded_profile(directory)
+        assert updated is not None
+        self.assertIsNone(updated.chains)
+
     def test_a_session_without_a_record_reads_as_none(self):
         self.assertIsNone(profiles.recorded_profile(session_dir()))
 

@@ -377,5 +377,109 @@ class Chains(unittest.TestCase):
         self.assertIn("nope", str(ctx.exception))
 
 
+class EffectiveProviderQuota(unittest.TestCase):
+    def setUp(self):
+        self.providers = pool("provider-a", "provider-b")
+        self.target = target(
+            resolve(
+                project={
+                    "profiles": {
+                        "default": {
+                            "runtime": "omp",
+                            "models": {"default": {"chain": ["provider-a/one"]}},
+                        },
+                        "review": {
+                            "runtime": "omp",
+                            "models": {"default": {"chain": ["provider-b/two"]}},
+                        },
+                    },
+                }
+            )
+        )
+
+    def test_selected_profile_and_override_use_only_their_own_provider(self):
+        for tired, live, profile, override in (
+            ("provider-a", "provider-b", "review", "provider-b/two"),
+            ("provider-b", "provider-a", "default", "provider-a/one"),
+        ):
+            with self.subTest(tired=tired):
+                data = ledger(live)
+                data["readings"][tired] = {
+                    "windows": {"hour": {"used_pct": 100}},
+                    "read_at": T0,
+                }
+                chosen = select(self.target, flag=profile, pool=self.providers, ledger=data)
+                self.assertEqual(chosen.chains, {"default": [override]})
+                other = "default" if profile == "review" else "review"
+                with self.assertRaises(models.Exhausted):
+                    select(self.target, flag=other, pool=self.providers, ledger=data)
+                chosen = select(
+                    self.target,
+                    flag=other,
+                    model=override,
+                    pool=self.providers,
+                    ledger=data,
+                )
+                self.assertEqual(chosen.chains, {"default": [override]})
+                with self.assertRaises(models.Exhausted):
+                    select(
+                        self.target,
+                        flag=profile,
+                        model=f"{tired}/other",
+                        pool=self.providers,
+                        ledger=data,
+                    )
+
+    def test_resume_checks_recorded_provider_without_resolving_current_profile(self):
+        data = ledger("provider-b")
+        data["readings"]["provider-a"] = {
+            "windows": {"hour": {"used_pct": 100}},
+            "read_at": T0,
+        }
+        recorded = SimpleNamespace(
+            runtime="omp",
+            model=None,
+            chains={"default": ["provider-b/two"]},
+        )
+        launch._resume_quota(self.target, recorded, pool=self.providers, ledger=data, now=T0)
+        recorded.chains = {"default": ["provider-a/one"]}
+        with self.assertRaises(models.Exhausted):
+            launch._resume_quota(self.target, recorded, pool=self.providers, ledger=data, now=T0)
+        recorded.runtime = "muse"
+        recorded.chains = {"default": ["provider-a/one", "provider-b/two"]}
+        with self.assertRaises(models.Exhausted):
+            launch._resume_quota(self.target, recorded, pool=self.providers, ledger=data, now=T0)
+
+    def test_muse_checks_its_actual_runtime_provider(self):
+        tgt = target(resolve(project={"profiles": {"default": {"runtime": "muse"}}}))
+        providers = pool("muse", "provider-a")
+        data = ledger("muse")
+        data["readings"]["provider-a"] = {"windows": {"h": {"used_pct": 100}}, "read_at": T0}
+        selected = select(tgt, model="provider-a/one", pool=providers, ledger=data)
+        self.assertEqual(selected.chains, {"default": ["muse/one"]})
+        data["readings"]["muse"] = {"windows": {"h": {"used_pct": 100}}, "read_at": T0}
+        with self.assertRaises(models.Exhausted):
+            select(tgt, model="provider-a/one", pool=providers, ledger=data)
+        with self.assertRaises(models.Exhausted):
+            select(tgt, pool=providers, ledger=data)
+
+    def test_unknown_override_respects_strict_quota_policy(self):
+        tgt = target(
+            resolve(
+                project={
+                    "profiles": {"default": {"runtime": "omp"}},
+                    "quota": {"unknown_blocks": True},
+                }
+            )
+        )
+        with self.assertRaises(models.Exhausted):
+            select(tgt, model="unknown", pool=self.providers, ledger=ledger("provider-a"))
+        recorded = SimpleNamespace(runtime="omp", model="unknown", chains={})
+        with self.assertRaises(models.Exhausted):
+            launch._resume_quota(
+                tgt, recorded, pool=self.providers, ledger=ledger("provider-a"), now=T0
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

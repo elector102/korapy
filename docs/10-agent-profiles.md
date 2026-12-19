@@ -106,7 +106,11 @@ Relation to the existing pieces:
   profiles own the chains; the ledger, states and the gate do not
   change. The gate runs over the resolved profile's chains at launch,
   and the per-launch overlay still carries the chains with exhausted
-  providers removed.
+  providers removed. A qualified model override is checked against its
+  own provider. Resumes use the chains recorded with the original session
+  instead of the current project profile; a model-only refinement retains
+  the recorded runtime. Legacy records without identifiable provider
+  evidence remain unknown.
 - Runtime adapters (`docs/03-muse-runtime.md` pattern): `with_models`,
   `argv`, `env`, `write_config`, `resume_handle` and `activity_file`
   keep their shapes. The adapter gains one read-only declaration,

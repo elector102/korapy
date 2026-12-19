@@ -485,6 +485,69 @@ class ModelAndRoleTest(OpsCase):
         self.assertEqual(found["role"], "reviewer")
         self.assertEqual(found["model"], "provider-a/model-1")
 
+    def test_resume_refuses_only_the_recorded_provider_quota(self):
+        providers = [
+            accounts.Provider(name=name, reader="pkg:Reader")
+            for name in ("provider-a", "provider-b")
+        ]
+
+        def reading(a, b):
+            return {
+                "readings": {
+                    name: {"windows": {"h": {"used_pct": used}}, "read_at": NOW}
+                    for name, used in (("provider-a", a), ("provider-b", b))
+                },
+                "marks": {},
+            }
+
+        unit, _ = self.start(
+            number=8,
+            model="provider-a/model-1",
+            pool_fn=lambda: providers,
+            ledger_fn=lambda: reading(0, 100),
+            now_fn=lambda: NOW,
+        )
+        session = self.leaf("lib", 8)
+        with open(os.path.join(session, "chat.jsonl"), "w", encoding="utf-8") as handle:
+            handle.write(json.dumps({"message": {"role": "assistant", "content": "work"}}) + "\n")
+        self.system.finish(unit)
+        recorded = profiles.recorded_profile(session)
+        assert recorded is not None
+        self.assertEqual(recorded.chains, {"default": ["provider-a/model-1"]})
+        kwargs = {
+            "hold_reason_fn": _free_hold,
+            "list_fn": self.system.list_fn,
+            "run": self.system.run,
+            "usage": roomy,
+            "host_ledger_fn": self.system.host_ledger_fn,
+            "pool_fn": lambda: providers,
+            "now_fn": lambda: NOW,
+        }
+        with self.assertRaises(models.Exhausted):
+            launch.resume(
+                self.target("lib"), 8, "continue", ledger_fn=lambda: reading(100, 0), **kwargs
+            )
+        self.assertEqual(len(self.system.started), 1)
+        resumed, _, _ = launch.resume(
+            self.target("lib"), 8, "continue", ledger_fn=lambda: reading(0, 100), **kwargs
+        )
+        self.assertEqual(len(self.system.started), 2)
+        self.system.finish(resumed)
+        with open(os.path.join(self.root, settings.PROJECT_FILE), "w", encoding="utf-8") as handle:
+            handle.write(TOML.replace('runtime = "omp"', 'runtime = "muse"'))
+        launch.resume(
+            self.target("lib"),
+            8,
+            "continue",
+            model="provider-b/model-2",
+            ledger_fn=lambda: reading(100, 0),
+            **kwargs,
+        )
+        changed = profiles.recorded_profile(session)
+        assert changed is not None
+        self.assertEqual(changed.runtime, "omp")
+        self.assertEqual(changed.chains, {"default": ["provider-b/model-2"]})
+
     def test_a_resume_records_the_session_role_and_model(self):
         unit, _ = self.start(number=8, model="provider-a/model-1")
         session = self.leaf("lib", 8)

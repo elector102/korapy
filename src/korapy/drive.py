@@ -56,6 +56,7 @@ from korapy import (
     hygiene,
     launch,
     mirror,
+    models,
     needsyou,
     paths,
     pause,
@@ -1142,6 +1143,10 @@ class QuotaSource:
     unknown_blocks: bool = quota.DEFAULT_UNKNOWN_BLOCKS
 
 
+class RefreshQuotaSource(QuotaSource):
+    """Project-wide union used for refreshing, never for ticket admission."""
+
+
 #: The quota input for rows without a project (withdrawn rows and safety
 #: fallbacks): no chains, so the quota gate always passes them.
 EMPTY_QUOTA = QuotaSource()
@@ -1976,9 +1981,10 @@ def gate(
     if not decided.allowed:
         return _skip(candidate, kind, decided.code, decided.reason)
 
+    chains = {} if isinstance(quota_source, RefreshQuotaSource) else quota_source.chains
     shut = quota.gate(
-        roles=sorted(quota_source.chains),
-        chains=quota_source.chains,
+        roles=sorted(chains),
+        chains=chains,
         ledger=ledger,
         now=now,
         stale_after=quota_source.stale_after,
@@ -2380,11 +2386,9 @@ def _project_quota(project, pool):
     """One project's quota input from its declared profiles and the pool.
 
     The declarations validate here (exit 4 naming the value), then the
-    gate reads the union of every declared profile's chains per role:
-    the pre-launch check cannot resolve per-ticket layers, so it covers
-    every chain any ticket could resolve to, and the launch re-resolves
-    exactly (exit 75 when the ticket's own profile is exhausted). With
-    no profiles declared the chains are empty, so the gate passes them.
+    refresh reads the union of every declared profile's chains per role.
+    The union is not an admission decision: launch checks the actual
+    ticket profile or recorded session (exit 75 when exhausted).
     The freshness bound comes from the shared helper over the pool
     providers those chains name, never a second resolver.
     """
@@ -2397,7 +2401,7 @@ def _project_quota(project, pool):
             for entry in chain:
                 if entry not in known:
                     known.append(entry)
-    return QuotaSource(
+    return RefreshQuotaSource(
         chains=chains,
         stale_after=quota.stale_after_for(chains, pool),
         low_pct=resolved["quota.low_pct"],
@@ -7561,6 +7565,8 @@ def _start_unit(
             idle=idle,
             message=message,
         )
+    except models.Exhausted as err:
+        return None, f"not started: provider quota: {err}", QUOTA_CODE, False, False
     except units.UnitExists as err:
         return None, f"race lost, already live ({err})", "launch", False, True
     except units.Unreachable as err:
