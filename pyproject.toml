@@ -23,7 +23,8 @@ dependencies = []
 korapy = "korapy.cli:main"
 
 [build-system]
-requires = ["uv_build>=0.13.5,<0.14.0"]
+# The bundled backend must match the uv version used by offline dist tests.
+requires = ["uv_build>=0.13.5,<0.15.0"]
 build-backend = "uv_build"
 
 [tool.uv]
