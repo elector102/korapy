@@ -20,6 +20,7 @@ here ever falls back to another profile silently: `lookup` refuses an
 undeclared name instead of substituting the default.
 """
 
+import hashlib
 import json
 import math
 import os
@@ -27,9 +28,10 @@ import re
 import tomllib
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from korapy import accounts, models, paths, runtimes, settings
+from korapy.runtimes import muse, omp
 
 #: The profile used when nothing else selects one.
 DEFAULT_PROFILE_NAME = "default"
@@ -918,6 +920,7 @@ def resolve(
 #: The session file holding the profile a session was launched on, next to
 #: the runtime record. Absent for sessions launched before profiles recorded.
 PROFILE_FILE = "profile"
+QUOTA_CHAINS_FILE = "quota-chains.json"
 
 
 @dataclass(frozen=True)
@@ -937,6 +940,7 @@ class RecordedProfile:
     layer_name: str
     source: str
     until: float | None = None
+    chains: dict[str, list[str]] | None = None
 
 
 def _check_recorded(raw: object, where: str) -> RecordedProfile:
@@ -951,7 +955,15 @@ def _check_recorded(raw: object, where: str) -> RecordedProfile:
             f"{where}: the profile record must be an object, not {type(raw).__name__}"
         )
     for key in raw:
-        if key not in ("profile", "runtime", "model", "layer", "layer_name", "source", "until"):
+        if key not in (
+            "profile",
+            "runtime",
+            "model",
+            "layer",
+            "layer_name",
+            "source",
+            "until",
+        ):
             raise ProfileError(f"{where}: the profile record has no key {key!r}")
     for key in ("profile", "runtime", "layer", "layer_name", "source"):
         if key not in raw:
@@ -990,12 +1002,41 @@ def _check_recorded(raw: object, where: str) -> RecordedProfile:
     )
 
 
+def _check_recorded_chains(chains, where):
+    if chains is not None and (
+        not isinstance(chains, dict)
+        or any(
+            not isinstance(role, str)
+            or not isinstance(chain, list)
+            or any(not isinstance(entry, str) or not entry for entry in chain)
+            for role, chain in chains.items()
+        )
+    ):
+        raise ProfileError(f"{where}: the profile record chains are invalid")
+    return chains
+
+
+def _profile_digest(raw, session_dir):
+    digest = hashlib.sha256(json.dumps(raw, sort_keys=True).encode("utf-8"))
+    config_name = muse.CONFIG_NAME if raw["runtime"] == muse.NAME else omp.CONFIG_NAME
+    config_path = os.path.join(session_dir, config_name)
+    try:
+        with open(config_path, "rb") as handle:
+            digest.update(handle.read())
+    except FileNotFoundError:
+        pass
+    except OSError as err:
+        raise ProfileError(f"{config_path}: {err}") from None
+    return digest.hexdigest()
+
+
 def record_profile(
     session_dir: str,
     profile: Profile,
     provenance: Provenance,
     model: str | None = None,
     runtime: str | None = None,
+    chains: dict[str, list[str]] | None = None,
 ) -> None:
     """Write the resolved profile into `session_dir`, next to the runtime record.
 
@@ -1015,36 +1056,28 @@ def record_profile(
     if runtime is not None and (not isinstance(runtime, str) or not runtime):
         raise ProfileError(f"profile record: runtime must be a runtime name, not {runtime!r}")
     target = os.path.join(session_dir, PROFILE_FILE)
-    stored = _check_recorded(
-        {
-            "profile": profile.name,
-            "runtime": runtime if runtime is not None else profile.runtime,
-            "model": model,
-            "layer": provenance.layer,
-            "layer_name": provenance.layer_name,
-            "source": provenance.source,
-            "until": provenance.until,
-        },
-        target,
-    )
+    raw = {
+        "profile": profile.name,
+        "runtime": runtime if runtime is not None else profile.runtime,
+        "model": model,
+        "layer": provenance.layer,
+        "layer_name": provenance.layer_name,
+        "source": provenance.source,
+        "until": provenance.until,
+    }
+    _check_recorded(raw, target)
+    _check_recorded_chains(chains, target)
     paths.ensure_dir(session_dir)
+    # Keep the historical profile schema readable by earlier versions.
+    # The sidecar is bound to this record before it can affect a resume.
     paths.atomic_write_text(
-        target,
+        os.path.join(session_dir, QUOTA_CHAINS_FILE),
         json.dumps(
-            {
-                "profile": stored.name,
-                "runtime": stored.runtime,
-                "model": stored.model,
-                "layer": stored.layer,
-                "layer_name": stored.layer_name,
-                "source": stored.source,
-                "until": stored.until,
-            },
-            indent=2,
-            sort_keys=True,
+            {"profile_digest": _profile_digest(raw, session_dir), "chains": chains}, sort_keys=True
         )
         + "\n",
     )
+    paths.atomic_write_text(target, json.dumps(raw, indent=2, sort_keys=True) + "\n")
 
 
 def recorded_profile(session_dir: str) -> RecordedProfile | None:
@@ -1068,4 +1101,17 @@ def recorded_profile(session_dir: str) -> RecordedProfile | None:
         raw = json.loads(text)
     except json.JSONDecodeError as err:
         raise ProfileError(f"{target}: {err}") from None
-    return _check_recorded(raw, target)
+    recorded = _check_recorded(raw, target)
+    snapshot_path = os.path.join(session_dir, QUOTA_CHAINS_FILE)
+    try:
+        with open(snapshot_path, encoding="utf-8") as handle:
+            snapshot = json.load(handle)
+    except FileNotFoundError:
+        return recorded
+    except (OSError, ValueError) as err:
+        raise ProfileError(f"{snapshot_path}: {err}") from None
+    if not isinstance(snapshot, dict):
+        raise ProfileError(f"{snapshot_path}: invalid quota snapshot")
+    if snapshot.get("profile_digest") != _profile_digest(raw, session_dir):
+        return recorded
+    return replace(recorded, chains=_check_recorded_chains(snapshot.get("chains"), snapshot_path))

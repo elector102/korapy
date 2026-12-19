@@ -52,6 +52,8 @@ def commit_rules():
     path = os.path.join(ROOT, ".githooks", "commit-msg")
     loader = importlib.machinery.SourceFileLoader("commit_msg_hook", path)
     spec = importlib.util.spec_from_loader(loader.name, loader)
+    if spec is None:
+        raise RuntimeError("cannot load the commit-msg hook")
     module = importlib.util.module_from_spec(spec)
     loader.exec_module(module)
     return module

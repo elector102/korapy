@@ -583,6 +583,16 @@ class StartUnitRefusalTest(unittest.TestCase):
             now=2000.0,
         )
 
+    def test_actual_model_quota_refusal_is_classified_as_quota(self):
+        from korapy import models
+
+        unit, note, code, blocked, race = self.start(models.Exhausted("no live provider"))
+        self.assertIsNone(unit)
+        self.assertEqual(code, drive.QUOTA_CODE)
+        self.assertIn("provider quota", note)
+        self.assertFalse(blocked)
+        self.assertFalse(race)
+
     def test_an_unreachable_holder_read_names_the_cause_and_blocks(self):
         from korapy import units
 

@@ -524,7 +524,11 @@ action, never the pass verdict for a full fleet:
 - `PROJECT_CEILING` or `REPO_CAP`: skip the candidate, keep scanning
   other projects and repos.
 - Quota refusal (exit 75 from the launch path): skip the candidate and
-  keep scanning; quota is per-project chains, so others may pass.
+  keep scanning. The actual ticket profile or recorded session determines
+  quota; the project-wide union is only used to refresh the ledger. A
+  planning pass can therefore report a candidate that launch later defers.
+  Its project remains conservatively busy for resource-share lending until
+  the actual launch decision; unused capacity is never assigned on a guess.
 - `dispatch_now` is never set by the loop: forced starts exist for
   operators, not for routine dispatch.
 
